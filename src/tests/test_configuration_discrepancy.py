@@ -8,9 +8,12 @@ adds no severity and claims no waiver.
 """
 from __future__ import annotations
 
+import asyncio
 import time
+from datetime import datetime, timezone
 
 import pytest
+from google.protobuf.json_format import MessageToDict
 
 from fusion import rules
 from fusion.rules import FusionInputs, compute_logistics_status
@@ -146,14 +149,24 @@ def test_no_configuration_factor_with_low_fuel_is_none():
     assert _state_name(status) == NONE
 
 
-def test_the_state_adds_no_severity():
+@pytest.mark.parametrize("cm_status,fuel,want_severity,want_factors,want_state", [
+    ("CONFIG_STATUS_NOT_MISSION_CAPABLE", 85.0, ls.LOGISTICS_SEVERITY_DEGRADED,
+     {"cm.overall_status": ls.LOGISTICS_SEVERITY_DEGRADED}, GREEN),
+    ("CONFIG_STATUS_MAJOR_DISCREPANCY", 1.0, ls.LOGISTICS_SEVERITY_CRITICAL,
+     {"cm.overall_status": ls.LOGISTICS_SEVERITY_DEGRADED,
+      "fuel": ls.LOGISTICS_SEVERITY_CRITICAL}, WITH_OTHERS),
+    ("CONFIG_STATUS_IN_COMPLIANCE", 85.0, ls.LOGISTICS_SEVERITY_OK, {}, NONE),
+])
+def test_the_state_adds_no_severity(cm_status, fuel, want_severity,
+                                    want_factors, want_state):
     # overall_severity and the factors are what they were: the state is
-    # derived from them, never fed back into them.
-    for cm_status, fuel in [("CONFIG_STATUS_NOT_MISSION_CAPABLE", 85.0),
-                            ("CONFIG_STATUS_MAJOR_DISCREPANCY", 1.0),
-                            ("CONFIG_STATUS_IN_COMPLIANCE", 85.0)]:
-        status = _status(cm_status, fuel=fuel)
-        assert status.overall_severity == rules._max_severity(status.constraining_factors)
+    # derived from them, never fed back into them. Each case names its
+    # severity and factors outright, so a change that moved both the
+    # factors and the overall severity together still fails here.
+    status = _status(cm_status, fuel=fuel)
+    assert status.overall_severity == want_severity
+    assert {f.factor_id: f.severity for f in status.constraining_factors} == want_factors
+    assert _state_name(status) == want_state
 
 
 # ---------------------------------------------------------------------------
@@ -192,3 +205,118 @@ def test_the_rule_looks_for_the_factor_the_cap_raises():
     assert factor is not None
     assert factor.factor_id == rules.CM_FACTOR_ID
     assert factor.severity == ls.LOGISTICS_SEVERITY_DEGRADED
+
+
+# ---------------------------------------------------------------------------
+# Publishing: a change in the state is published even when the severity
+# holds. Drives the workflow handlers on a stub ObjectContext (the same
+# minimal stand-in test_provenance_ownership.py uses).
+# ---------------------------------------------------------------------------
+class _StubCtx:
+    def __init__(self, key: str, now_ns: int):
+        self._key = key
+        self._now_ns = now_ns
+        self._state: dict[str, object] = {}
+
+    def key(self) -> str:
+        return self._key
+
+    def time(self):
+        return datetime.fromtimestamp(self._now_ns / 1_000_000_000, tz=timezone.utc)
+
+    async def get(self, name: str, type_hint=None):
+        return self._state.get(name)
+
+    def set(self, name: str, value) -> None:
+        self._state[name] = value
+
+    def clear(self, name: str) -> None:
+        self._state.pop(name, None)
+
+    async def run(self, label: str, fn):
+        return fn()
+
+    def object_send(self, handler, *, key, arg, send_delay=None):
+        pass
+
+
+@pytest.fixture
+def published():
+    from workflows import asset_logistics
+    out: list[ls.AssetLogisticsStatusUpdate] = []
+
+    def stub_publish(topic: str, key: str, value: bytes) -> None:
+        if topic == "asset-logistics-status":
+            out.append(ls.AssetLogisticsStatusUpdate.FromString(value))
+
+    asset_logistics.set_kafka_publisher(stub_publish)
+    asset_logistics.set_declared_load({"asset": {}, "variant": {}})
+    asset_logistics.set_thresholds(Thresholds())
+    yield out
+
+
+def _send_telemetry(ctx: _StubCtx, fuel: float) -> None:
+    from workflows.asset_logistics import on_proprietary_update
+    evt = _telemetry(fuel_value=fuel, sample_time_ns=ctx._now_ns - 30_000_000_000)
+    asyncio.run(on_proprietary_update(ctx, evt.SerializeToString()))
+
+
+def _send_cm(ctx: _StubCtx, cm_status: str) -> None:
+    from workflows.asset_logistics import on_cm_state_change
+    asyncio.run(on_cm_state_change(ctx, MessageToDict(_cm_state(cm_status))))
+
+
+def _names(updates: list[ls.AssetLogisticsStatusUpdate]) -> list[tuple[str, str]]:
+    return [(ls.LogisticsSeverity.Name(u.status.overall_severity),
+             ls.ConfigurationDiscrepancyState.Name(u.status.configuration_discrepancy))
+            for u in updates]
+
+
+def test_a_state_change_at_the_same_severity_is_published(published):
+    ctx = _StubCtx(ASSET_ID, _now_ns())
+    _send_cm(ctx, "CONFIG_STATUS_NOT_MISSION_CAPABLE")
+    _send_telemetry(ctx, 85.0)
+    del published[:]
+
+    # Fuel drops into DEGRADED: the severity stays DEGRADED, the state moves
+    # from operationally green to with other factors.
+    _send_telemetry(ctx, 25.0)
+    assert _names(published) == [("LOGISTICS_SEVERITY_DEGRADED", WITH_OTHERS)]
+    update = published[-1]
+    assert not update.is_transition, "the severity did not change"
+    assert not update.is_initial
+    assert update.previous_severity == ls.LOGISTICS_SEVERITY_DEGRADED
+
+    # Fuel recovers: the same severity again, and the state moves back.
+    _send_telemetry(ctx, 85.0)
+    assert _names(published) == [("LOGISTICS_SEVERITY_DEGRADED", WITH_OTHERS),
+                                 ("LOGISTICS_SEVERITY_DEGRADED", GREEN)]
+    assert published[-1].status.status_revision == update.status.status_revision + 1
+
+
+def test_no_change_in_severity_or_state_stays_quiet(published):
+    ctx = _StubCtx(ASSET_ID, _now_ns())
+    _send_cm(ctx, "CONFIG_STATUS_NOT_MISSION_CAPABLE")
+    _send_telemetry(ctx, 25.0)
+    del published[:]
+
+    _send_telemetry(ctx, 26.0)
+    _send_cm(ctx, "CONFIG_STATUS_NOT_MISSION_CAPABLE")
+    assert published == []
+
+
+def test_a_status_published_before_the_state_existed_is_republished_once(published):
+    # An asset whose last publish predates the field has a stored severity
+    # and no stored state: what it published carried the field unset. Its
+    # next recompute publishes the named state once, then goes quiet.
+    from workflows.asset_logistics import _KEY_LAST_CONFIG_DISCREPANCY
+    ctx = _StubCtx(ASSET_ID, _now_ns())
+    _send_cm(ctx, "CONFIG_STATUS_IN_COMPLIANCE")
+    _send_telemetry(ctx, 85.0)
+    ctx.clear(_KEY_LAST_CONFIG_DISCREPANCY)
+    del published[:]
+
+    _send_telemetry(ctx, 85.0)
+    assert _names(published) == [("LOGISTICS_SEVERITY_OK", NONE)]
+    _send_telemetry(ctx, 85.0)
+    assert len(published) == 1
