@@ -37,6 +37,9 @@
                           │ emits when:
                           │   - is_initial=true (first observation)
                           │   - is_transition=true (severity changed)
+                          │   - configuration_discrepancy changed
+                          │     (is_transition stays false if the
+                          │     severity did not change)
                           │   - on_timer fires (cadenced, force_emit)
                           ▼
               ┌──────────────────────────┐
@@ -116,6 +119,7 @@ a future iteration if we need lifecycle state separate from severity.)
 | `latest_windows_dict` | dict | WindowedTelemetry | input to rules |
 | `cm_state_dict` | dict | AsMaintainedConfiguration | input to rules |
 | `last_emitted_severity` | int | computed | for is_transition detection |
+| `last_emitted_configuration_discrepancy` | int | computed | publish on a change in the state at the same severity |
 | `status_revision` | uint64 | counter | monotonic per emission |
 | `next_timer_ns` | int | computed | debounce on_timer scheduling |
 

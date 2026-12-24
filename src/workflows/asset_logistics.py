@@ -495,6 +495,14 @@ _KEY_EFFECTOR_COUNTED_URNS = "effector_counted_urns_list"
 # is computed).
 _KEY_REGISTRY_PLATFORM_VARIANT = "registry_platform_variant"
 _KEY_LAST_SEVERITY = "last_emitted_severity"
+# The configuration_discrepancy state last published. A change in it is
+# published even when overall_severity stays the same: the state can move
+# (operationally green to with other factors, say) while the severity holds
+# at DEGRADED, and a consumer reading the field would otherwise keep the old
+# one until the next severity change. Absent means the last publish carried
+# the field unset (0), which is what a status published before this key
+# existed carried.
+_KEY_LAST_CONFIG_DISCREPANCY = "last_emitted_configuration_discrepancy"
 _KEY_REVISION = "status_revision"
 _KEY_NEXT_TIMER = "next_timer_ns"
 
@@ -832,7 +840,8 @@ async def _recompute_and_maybe_emit(
     trigger: str,
     force_emit: bool = False,
 ) -> None:
-    """Pull latest state, run pure rules, emit if transitioning or forced."""
+    """Pull latest state, run pure rules, emit on the first status, a
+    severity change, a configuration_discrepancy change, or when forced."""
     telemetry_dict = await ctx.get(_KEY_TELEMETRY, type_hint=dict)
     derived_telemetry_dict = await ctx.get(_KEY_DERIVED_TELEMETRY, type_hint=dict)
     windows_dict = await ctx.get(_KEY_WINDOWS, type_hint=dict)
@@ -916,8 +925,10 @@ async def _recompute_and_maybe_emit(
     prev_sev = await ctx.get(_KEY_LAST_SEVERITY, type_hint=int)
     is_initial = prev_sev is None
     is_transition = (not is_initial) and prev_sev != status.overall_severity
+    prev_cd = await ctx.get(_KEY_LAST_CONFIG_DISCREPANCY, type_hint=int) or 0
+    cd_changed = prev_cd != status.configuration_discrepancy
 
-    if not (is_initial or is_transition or force_emit):
+    if not (is_initial or is_transition or cd_changed or force_emit):
         return  # quiet update, no emission
 
     # One writer per asset, from record provenance (see
@@ -977,6 +988,7 @@ async def _recompute_and_maybe_emit(
         ),
     )
     ctx.set(_KEY_LAST_SEVERITY, status.overall_severity)
+    ctx.set(_KEY_LAST_CONFIG_DISCREPANCY, status.configuration_discrepancy)
     ctx.set(_KEY_REVISION, revision)
 
     # Maintainer attention flow (2026-06-30): on TRANSITION into
