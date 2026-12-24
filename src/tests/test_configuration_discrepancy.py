@@ -200,6 +200,93 @@ def test_in_compliance_with_no_sample_time_is_none():
     assert _state_name(status) == NONE
 
 
+# ---------------------------------------------------------------------------
+# A capability-only asset: no telemetry, only the weapons-capability feed.
+# Its feed's age is not judged, so it is never shown green in operation.
+# ---------------------------------------------------------------------------
+def _capability_only(cm_status: str | None, *,
+                     ammo: int = 40) -> ls.AssetLogisticsStatus:
+    snapshot = {
+        "schema_revision": 1,
+        "asset_id": ASSET_ID,
+        "schema_version": "002.3",
+        "mode": "SIMULATION",
+        "capabilities": [{
+            "capability_id": "MRAD_Interceptor", "store_location": 1,
+            "store_category": "AIR", "ammo": ammo, "simulated": True,
+        }],
+    }
+    inputs = FusionInputs(
+        asset_id=ASSET_ID,
+        platform_variant=VARIANT,
+        latest_telemetry=None,
+        telemetry_windows=None,
+        cm_state=_cm_state(cm_status) if cm_status is not None else None,
+        capability_snapshot=snapshot,
+    )
+    return compute_logistics_status(inputs, Thresholds.from_env(), _now_ns())
+
+
+@pytest.mark.parametrize("cm_status", [
+    "CONFIG_STATUS_MAJOR_DISCREPANCY",
+    "CONFIG_STATUS_NOT_MISSION_CAPABLE",
+])
+def test_a_capability_only_asset_is_unspecified_not_green(cm_status):
+    # No "no telemetry" factor is raised for it, so the configuration factor
+    # is the only one; but the capability feed's age is not judged.
+    status = _capability_only(cm_status)
+    assert status.overall_severity == ls.LOGISTICS_SEVERITY_DEGRADED
+    assert _factor_ids(status) == {"cm.overall_status"}
+    assert _state_name(status) == UNSPECIFIED
+
+
+def test_a_capability_only_asset_with_low_ammo_is_with_other_factors():
+    # Another factor is known not OK, whatever the feed's age.
+    status = _capability_only("CONFIG_STATUS_NOT_MISSION_CAPABLE", ammo=1)
+    assert "inventory.MRAD_Interceptor" in _factor_ids(status)
+    assert _state_name(status) == WITH_OTHERS
+
+
+def test_a_capability_only_asset_in_compliance_is_none():
+    assert _state_name(_capability_only("CONFIG_STATUS_IN_COMPLIANCE")) == NONE
+
+
+def test_no_telemetry_and_no_capability_feed_is_with_other_factors():
+    # Nothing observed at all raises the "no telemetry" factor: that is a
+    # factor not OK, not an input left unjudged.
+    inputs = FusionInputs(
+        asset_id=ASSET_ID, platform_variant=VARIANT,
+        latest_telemetry=None, telemetry_windows=None,
+        cm_state=_cm_state("CONFIG_STATUS_NOT_MISSION_CAPABLE"),
+    )
+    status = compute_logistics_status(inputs, Thresholds.from_env(), _now_ns())
+    assert _factor_ids(status) == {"cm.overall_status", "stale_inputs"}
+    assert _state_name(status) == WITH_OTHERS
+
+
+@pytest.mark.parametrize("cm_status", [
+    "CONFIG_STATUS_MAJOR_DISCREPANCY",
+    "CONFIG_STATUS_NOT_MISSION_CAPABLE",
+])
+def test_a_missing_fuel_reading_does_not_block_green(cm_status):
+    # One reading absent from fresh telemetry raises no factor, so it does
+    # not raise the severity and does not stop the state being green, the
+    # same way. Only the configuration status and the telemetry's age have
+    # to be judged.
+    now = _now_ns()
+    evt = _telemetry(fuel_value=85.0, sample_time_ns=now - 30_000_000_000)
+    evt.sustainment.fluids.ClearField("fuel_remaining")
+    inputs = FusionInputs(
+        asset_id=ASSET_ID, platform_variant=VARIANT,
+        latest_telemetry=evt, telemetry_windows=_windows(),
+        cm_state=_cm_state(cm_status),
+    )
+    status = compute_logistics_status(inputs, Thresholds.from_env(), now)
+    assert status.overall_severity == ls.LOGISTICS_SEVERITY_DEGRADED
+    assert _factor_ids(status) == {"cm.overall_status"}
+    assert _state_name(status) == GREEN
+
+
 @pytest.mark.parametrize("cm_status,fuel,want_severity,want_factors,want_state", [
     ("CONFIG_STATUS_NOT_MISSION_CAPABLE", 85.0, ls.LOGISTICS_SEVERITY_DEGRADED,
      {"cm.overall_status": ls.LOGISTICS_SEVERITY_DEGRADED}, GREEN),

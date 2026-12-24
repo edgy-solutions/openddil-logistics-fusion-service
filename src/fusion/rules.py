@@ -962,9 +962,16 @@ def _telemetry_sample_ns(inputs: FusionInputs) -> int:
 
 
 def _staleness_judged(inputs: FusionInputs) -> bool:
-    """False only when there is telemetry with no sample time, the one case
-    _eval_staleness returns no factor because it cannot judge."""
-    return inputs.latest_telemetry is None or _telemetry_sample_ns(inputs) != 0
+    """Whether the age of the asset's feed was judged. False in the two
+    cases _eval_staleness returns no factor because it cannot judge:
+    telemetry with no sample time, and a capability-only asset (no
+    telemetry, only the capability feed, whose age is not judged).
+
+    No telemetry and no capability feed is judged: _eval_staleness raises
+    its "no telemetry" factor."""
+    if inputs.latest_telemetry is None:
+        return not inputs.capability_snapshot
+    return _telemetry_sample_ns(inputs) != 0
 
 
 def _eval_staleness(inputs: FusionInputs,
@@ -975,7 +982,8 @@ def _eval_staleness(inputs: FusionInputs,
         # telemetry, only the weapons-capability feed) IS being observed;
         # the capability snapshot is its input. Don't false-flag
         # it "no telemetry". Staleness of the capability feed itself is out
-        # of Sub-phase F scope.
+        # of Sub-phase F scope, so its age is not judged: _staleness_judged
+        # says so to the discrepancy state.
         if inputs.capability_snapshot:
             return None
         return ls.ConstrainingFactor(
@@ -1011,12 +1019,15 @@ def _configuration_discrepancy_state(
     UNSPECIFIED: the configuration status was not judged (no configuration
     state, CONFIG_STATUS_UNSPECIFIED, or a status fusion does not map); or
     the configuration factor is the only factor not OK but staleness could
-    not be judged (telemetry with no sample time).
+    not be judged (telemetry with no sample time, or a capability-only
+    asset whose feed's age is not judged).
     NONE: the configuration status was judged and raised no factor (in
     compliance, or a minor discrepancy).
-    OPERATIONALLY_GREEN: the configuration factor is the only factor not
-    OK; every other factor is LOGISTICS_SEVERITY_OK, or there is none; and
-    staleness was judged.
+    OPERATIONALLY_GREEN: the configuration status is known, the
+    telemetry's age was judged, and no factor other than the configuration
+    factor is above OK (every other factor is LOGISTICS_SEVERITY_OK, or
+    there is none). A single reading that is missing, such as fuel, raises
+    no factor and so does not block it, as it does not raise the severity.
     WITH_OTHER_FACTORS: some other factor is not OK as well. That is known
     whatever was not judged.
 
