@@ -1,0 +1,194 @@
+"""ADR-0035 IH-2 (amended 2026-12-24): configuration_discrepancy on the
+logistics status.
+
+The configuration factor is capped at DEGRADED, so overall_severity alone
+cannot tell an asset degraded only by its configuration records from one
+degraded in operation. configuration_discrepancy names the difference. It
+adds no severity and claims no waiver.
+"""
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from fusion import rules
+from fusion.rules import FusionInputs, compute_logistics_status
+from fusion.thresholds import Thresholds
+
+from openddil.configuration.v1 import as_maintained_pb2 as cm
+from openddil.logistics.v1 import logistics_status_pb2 as ls
+from openddil.logistics.v1 import windowed_telemetry_pb2 as win
+from openddil.telemetry.v1 import telemetry_pb2 as tel
+
+ASSET_ID = "USA-ARMY-1HBCT-M1A2-4773"
+VARIANT = "M1A2-SEPv3"
+
+NONE = "CONFIGURATION_DISCREPANCY_STATE_NONE"
+GREEN = "CONFIGURATION_DISCREPANCY_STATE_OPERATIONALLY_GREEN"
+WITH_OTHERS = "CONFIGURATION_DISCREPANCY_STATE_WITH_OTHER_FACTORS"
+
+
+@pytest.fixture(autouse=True)
+def _declare_test_variant():
+    rules.set_wear_manifest_for_test(
+        {VARIANT: {"track", "engine", "barrel", "suspension", "transmission"}}
+    )
+    yield
+    rules.set_wear_manifest_for_test(None)
+
+
+def _now_ns() -> int:
+    return int(time.time() * 1_000_000_000)
+
+
+def _telemetry(*, fuel_value: float, sample_time_ns: int) -> tel.EntityTelemetryEvent:
+    evt = tel.EntityTelemetryEvent()
+    evt.asset.asset_id = ASSET_ID
+    evt.asset.platform_variant = VARIANT
+    evt.sustainment.fluids.fuel_remaining.value = fuel_value
+    evt.sustainment.fluids.fuel_remaining.unit = "%"
+    evt.provenance.sample_time.FromNanoseconds(sample_time_ns)
+    return evt
+
+
+def _windows() -> win.WindowedTelemetry:
+    w = win.WindowedTelemetry()
+    w.asset_id = ASSET_ID
+    w.platform_variant = VARIANT
+    return w
+
+
+def _cm_state(status_name: str) -> cm.AsMaintainedConfiguration:
+    state = cm.AsMaintainedConfiguration()
+    state.asset_id = ASSET_ID
+    state.baseline_id = "M1A2-SEPv3-Baseline-2024.2"
+    state.overall_status = cm.ConfigurationStatus.Value(status_name)
+    return state
+
+
+def _status(cm_status: str | None, *, fuel: float = 85.0,
+            age_s: float = 30.0) -> ls.AssetLogisticsStatus:
+    now = _now_ns()
+    inputs = FusionInputs(
+        asset_id=ASSET_ID,
+        platform_variant=VARIANT,
+        latest_telemetry=_telemetry(fuel_value=fuel,
+                                    sample_time_ns=now - int(age_s * 1e9)),
+        telemetry_windows=_windows(),
+        cm_state=_cm_state(cm_status) if cm_status else None,
+    )
+    return compute_logistics_status(inputs, Thresholds.from_env(), now)
+
+
+def _state_name(status: ls.AssetLogisticsStatus) -> str:
+    return ls.ConfigurationDiscrepancyState.Name(status.configuration_discrepancy)
+
+
+def _factor_ids(status: ls.AssetLogisticsStatus) -> set[str]:
+    return {f.factor_id for f in status.constraining_factors}
+
+
+# ---------------------------------------------------------------------------
+# The cap site: the configuration factor alone holds the status at DEGRADED,
+# and the state names it.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("cm_status", [
+    "CONFIG_STATUS_MAJOR_DISCREPANCY",
+    "CONFIG_STATUS_NOT_MISSION_CAPABLE",
+])
+def test_configuration_only_is_operationally_green(cm_status):
+    status = _status(cm_status)
+    # The cap still holds, and the factor is still listed.
+    assert status.overall_severity == ls.LOGISTICS_SEVERITY_DEGRADED
+    assert _factor_ids(status) == {"cm.overall_status"}
+    assert _state_name(status) == GREEN
+
+
+@pytest.mark.parametrize("cm_status", [
+    "CONFIG_STATUS_MAJOR_DISCREPANCY",
+    "CONFIG_STATUS_NOT_MISSION_CAPABLE",
+])
+def test_configuration_with_low_fuel_is_with_other_factors(cm_status):
+    status = _status(cm_status, fuel=1.0)
+    assert "cm.overall_status" in _factor_ids(status)
+    assert len(_factor_ids(status)) >= 2
+    assert status.overall_severity > ls.LOGISTICS_SEVERITY_DEGRADED
+    assert _state_name(status) == WITH_OTHERS
+
+
+def test_configuration_with_stale_inputs_is_with_other_factors():
+    # A staleness factor is a factor that is not OK: the asset is not shown
+    # green in operation when its inputs are old.
+    stale_s = Thresholds.from_env().stale_input_seconds * 10
+    status = _status("CONFIG_STATUS_MAJOR_DISCREPANCY", age_s=stale_s)
+    assert "cm.overall_status" in _factor_ids(status)
+    assert "stale_inputs" in _factor_ids(status)
+    assert _state_name(status) == WITH_OTHERS
+
+
+@pytest.mark.parametrize("cm_status", [
+    "CONFIG_STATUS_IN_COMPLIANCE",
+    # A minor discrepancy raises no configuration factor.
+    "CONFIG_STATUS_MINOR_DISCREPANCY",
+    None,
+])
+def test_no_configuration_factor_is_none(cm_status):
+    status = _status(cm_status)
+    assert "cm.overall_status" not in _factor_ids(status)
+    assert status.overall_severity == ls.LOGISTICS_SEVERITY_OK
+    assert _state_name(status) == NONE
+
+
+def test_no_configuration_factor_with_low_fuel_is_none():
+    status = _status("CONFIG_STATUS_IN_COMPLIANCE", fuel=1.0)
+    assert status.overall_severity > ls.LOGISTICS_SEVERITY_DEGRADED
+    assert _state_name(status) == NONE
+
+
+def test_the_state_adds_no_severity():
+    # overall_severity and the factors are what they were: the state is
+    # derived from them, never fed back into them.
+    for cm_status, fuel in [("CONFIG_STATUS_NOT_MISSION_CAPABLE", 85.0),
+                            ("CONFIG_STATUS_MAJOR_DISCREPANCY", 1.0),
+                            ("CONFIG_STATUS_IN_COMPLIANCE", 85.0)]:
+        status = _status(cm_status, fuel=fuel)
+        assert status.overall_severity == rules._max_severity(status.constraining_factors)
+
+
+# ---------------------------------------------------------------------------
+# The pure rule, on hand-made factor lists.
+# ---------------------------------------------------------------------------
+def _factor(factor_id: str, severity: int) -> ls.ConstrainingFactor:
+    return ls.ConstrainingFactor(factor_id=factor_id, severity=severity)
+
+
+@pytest.mark.parametrize("factors,want", [
+    ([], NONE),
+    ([("fuel", ls.LOGISTICS_SEVERITY_CRITICAL)], NONE),
+    ([("cm.overall_status", ls.LOGISTICS_SEVERITY_DEGRADED)], GREEN),
+    # Another factor at OK does not stop the asset being green in operation.
+    ([("cm.overall_status", ls.LOGISTICS_SEVERITY_DEGRADED),
+      ("fuel", ls.LOGISTICS_SEVERITY_OK)], GREEN),
+    ([("cm.overall_status", ls.LOGISTICS_SEVERITY_DEGRADED),
+      ("fuel", ls.LOGISTICS_SEVERITY_DEGRADED)], WITH_OTHERS),
+    # An unset severity on another factor is not OK.
+    ([("cm.overall_status", ls.LOGISTICS_SEVERITY_DEGRADED),
+      ("fuel", ls.LOGISTICS_SEVERITY_UNSPECIFIED)], WITH_OTHERS),
+])
+def test_configuration_discrepancy_state_rule(factors, want):
+    got = rules._configuration_discrepancy_state(
+        [_factor(fid, sev) for fid, sev in factors])
+    assert ls.ConfigurationDiscrepancyState.Name(got) == want
+
+
+def test_the_rule_looks_for_the_factor_the_cap_raises():
+    # The rule and _eval_cm_state name the factor from one constant, so a
+    # rename of the factor cannot leave the rule looking for the old name.
+    factor = rules._eval_cm_state(
+        FusionInputs(ASSET_ID, VARIANT, None, None,
+                     _cm_state("CONFIG_STATUS_NOT_MISSION_CAPABLE")),
+        Thresholds.from_env())
+    assert factor is not None
+    assert factor.factor_id == rules.CM_FACTOR_ID
+    assert factor.severity == ls.LOGISTICS_SEVERITY_DEGRADED

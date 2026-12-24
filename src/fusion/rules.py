@@ -872,6 +872,11 @@ def _eval_operational_state(inputs: FusionInputs,
     return factors
 
 
+# The factor _eval_cm_state raises, and the one
+# _configuration_discrepancy_state looks for.
+CM_FACTOR_ID = "cm.overall_status"
+
+
 def _eval_cm_state(inputs: FusionInputs,
                     thresholds: Thresholds) -> ls.ConstrainingFactor | None:
     if inputs.cm_state is None:
@@ -902,9 +907,14 @@ def _eval_cm_state(inputs: FusionInputs,
     #
     # A CM state that ever genuinely means "do not operate this asset"
     # (safety-of-use notice, grounding directive) is a distinct input
-    # and would arrive as its own factor, not through this mapping. See
-    # follow-up: explicit OPERATING_WITH_CM_WAIVER enum (B4) for the
-    # first-class rendering of the CM-red/ops-green quadrant.
+    # and would arrive as its own factor, not through this mapping.
+    #
+    # Because of the cap, overall_severity alone cannot tell an asset
+    # degraded only by its configuration records from one degraded in
+    # operation. compute_logistics_status names the difference in
+    # configuration_discrepancy (ADR-0035 IH-2, amended 2026-12-24); see
+    # _configuration_discrepancy_state. That is a state the factors
+    # already show, not a waiver: no waiver record lies behind it.
     cs = inputs.cm_state.DESCRIPTOR.fields_by_name["overall_status"].enum_type
     name_to_sev: dict[str, int | None] = {
         "CONFIG_STATUS_UNSPECIFIED":          None,
@@ -921,7 +931,7 @@ def _eval_cm_state(inputs: FusionInputs,
     if sev is None:
         return None
     return ls.ConstrainingFactor(
-        factor_id="cm.overall_status",
+        factor_id=CM_FACTOR_ID,
         severity=sev,
         description=f"As-Maintained configuration status: {status_name}",
     )
@@ -960,6 +970,29 @@ def _eval_staleness(inputs: FusionInputs,
     )
 
 
+def _configuration_discrepancy_state(
+        factors: Iterable[ls.ConstrainingFactor]) -> int:
+    """ADR-0035 IH-2 (amended 2026-12-24): whether the configuration factor
+    is what holds this status below OK.
+
+    NONE: no configuration factor (a minor discrepancy raises none, and
+    neither does an asset with no configuration state yet).
+    OPERATIONALLY_GREEN: the configuration factor is the only factor not
+    OK; every other factor is LOGISTICS_SEVERITY_OK, or there is none.
+    WITH_OTHER_FACTORS: some other factor is not OK as well.
+
+    Reads the factors only, so it never disagrees with them. Claims no
+    waiver.
+    """
+    items = list(factors)
+    if not any(f.factor_id == CM_FACTOR_ID for f in items):
+        return ls.CONFIGURATION_DISCREPANCY_STATE_NONE
+    if all(f.severity == ls.LOGISTICS_SEVERITY_OK
+           for f in items if f.factor_id != CM_FACTOR_ID):
+        return ls.CONFIGURATION_DISCREPANCY_STATE_OPERATIONALLY_GREEN
+    return ls.CONFIGURATION_DISCREPANCY_STATE_WITH_OTHER_FACTORS
+
+
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
@@ -993,6 +1026,7 @@ def compute_logistics_status(
         platform_variant=inputs.platform_variant,
         overall_severity=overall,
         constraining_factors=factors,
+        configuration_discrepancy=_configuration_discrepancy_state(factors),
     )
 
     # Earliest non-critical factor's projected_time_to_worse becomes the
