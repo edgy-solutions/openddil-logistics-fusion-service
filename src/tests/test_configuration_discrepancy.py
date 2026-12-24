@@ -27,6 +27,7 @@ from openddil.telemetry.v1 import telemetry_pb2 as tel
 ASSET_ID = "USA-ARMY-1HBCT-M1A2-4773"
 VARIANT = "M1A2-SEPv3"
 
+UNSPECIFIED = "CONFIGURATION_DISCREPANCY_STATE_UNSPECIFIED"
 NONE = "CONFIGURATION_DISCREPANCY_STATE_NONE"
 GREEN = "CONFIGURATION_DISCREPANCY_STATE_OPERATIONALLY_GREEN"
 WITH_OTHERS = "CONFIGURATION_DISCREPANCY_STATE_WITH_OTHER_FACTORS"
@@ -45,13 +46,14 @@ def _now_ns() -> int:
     return int(time.time() * 1_000_000_000)
 
 
-def _telemetry(*, fuel_value: float, sample_time_ns: int) -> tel.EntityTelemetryEvent:
+def _telemetry(*, fuel_value: float, sample_time_ns: int | None) -> tel.EntityTelemetryEvent:
     evt = tel.EntityTelemetryEvent()
     evt.asset.asset_id = ASSET_ID
     evt.asset.platform_variant = VARIANT
     evt.sustainment.fluids.fuel_remaining.value = fuel_value
     evt.sustainment.fluids.fuel_remaining.unit = "%"
-    evt.provenance.sample_time.FromNanoseconds(sample_time_ns)
+    if sample_time_ns is not None:
+        evt.provenance.sample_time.FromNanoseconds(sample_time_ns)
     return evt
 
 
@@ -62,24 +64,32 @@ def _windows() -> win.WindowedTelemetry:
     return w
 
 
-def _cm_state(status_name: str) -> cm.AsMaintainedConfiguration:
+def _cm_state(status: str | int) -> cm.AsMaintainedConfiguration:
+    # A name, or a bare number for a status the enum does not have.
     state = cm.AsMaintainedConfiguration()
     state.asset_id = ASSET_ID
     state.baseline_id = "M1A2-SEPv3-Baseline-2024.2"
-    state.overall_status = cm.ConfigurationStatus.Value(status_name)
+    state.overall_status = (cm.ConfigurationStatus.Value(status)
+                            if isinstance(status, str) else status)
     return state
 
 
-def _status(cm_status: str | None, *, fuel: float = 85.0,
-            age_s: float = 30.0) -> ls.AssetLogisticsStatus:
+# A configuration status number no ConfigurationStatus value has.
+UNMAPPED = 99
+
+
+def _status(cm_status: str | int | None, *, fuel: float = 85.0,
+            age_s: float | None = 30.0) -> ls.AssetLogisticsStatus:
+    # age_s=None: telemetry with no sample time.
     now = _now_ns()
     inputs = FusionInputs(
         asset_id=ASSET_ID,
         platform_variant=VARIANT,
-        latest_telemetry=_telemetry(fuel_value=fuel,
-                                    sample_time_ns=now - int(age_s * 1e9)),
+        latest_telemetry=_telemetry(
+            fuel_value=fuel,
+            sample_time_ns=None if age_s is None else now - int(age_s * 1e9)),
         telemetry_windows=_windows(),
-        cm_state=_cm_state(cm_status) if cm_status else None,
+        cm_state=_cm_state(cm_status) if cm_status is not None else None,
     )
     return compute_logistics_status(inputs, Thresholds.from_env(), now)
 
@@ -134,7 +144,6 @@ def test_configuration_with_stale_inputs_is_with_other_factors():
     "CONFIG_STATUS_IN_COMPLIANCE",
     # A minor discrepancy raises no configuration factor.
     "CONFIG_STATUS_MINOR_DISCREPANCY",
-    None,
 ])
 def test_no_configuration_factor_is_none(cm_status):
     status = _status(cm_status)
@@ -146,6 +155,48 @@ def test_no_configuration_factor_is_none(cm_status):
 def test_no_configuration_factor_with_low_fuel_is_none():
     status = _status("CONFIG_STATUS_IN_COMPLIANCE", fuel=1.0)
     assert status.overall_severity > ls.LOGISTICS_SEVERITY_DEGRADED
+    assert _state_name(status) == NONE
+
+
+# ---------------------------------------------------------------------------
+# Unknown never reads as NONE.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("fuel", [85.0, 1.0])
+@pytest.mark.parametrize("cm_status", [
+    None,                          # no configuration state yet
+    "CONFIG_STATUS_UNSPECIFIED",
+    UNMAPPED,                      # a number the enum does not have
+])
+def test_an_unknown_configuration_status_is_unspecified(cm_status, fuel):
+    status = _status(cm_status, fuel=fuel)
+    # No factor, as before: the severity is unchanged.
+    assert "cm.overall_status" not in _factor_ids(status)
+    assert _state_name(status) == UNSPECIFIED
+
+
+@pytest.mark.parametrize("cm_status", [
+    "CONFIG_STATUS_MAJOR_DISCREPANCY",
+    "CONFIG_STATUS_NOT_MISSION_CAPABLE",
+])
+def test_configuration_only_with_no_sample_time_is_unspecified(cm_status):
+    # Staleness cannot be judged, so the asset is not shown green in
+    # operation; nor is it shown with other factors, since none is known.
+    status = _status(cm_status, age_s=None)
+    assert status.overall_severity == ls.LOGISTICS_SEVERITY_DEGRADED
+    assert _factor_ids(status) == {"cm.overall_status"}
+    assert _state_name(status) == UNSPECIFIED
+
+
+def test_configuration_with_low_fuel_and_no_sample_time_is_with_other_factors():
+    # Another factor is known not OK, whatever staleness would have said.
+    status = _status("CONFIG_STATUS_MAJOR_DISCREPANCY", fuel=1.0, age_s=None)
+    assert _state_name(status) == WITH_OTHERS
+
+
+def test_in_compliance_with_no_sample_time_is_none():
+    # Staleness matters only to the green case: with no configuration
+    # factor, the state is NONE whatever the sample time.
+    status = _status("CONFIG_STATUS_IN_COMPLIANCE", age_s=None)
     assert _state_name(status) == NONE
 
 
@@ -176,22 +227,33 @@ def _factor(factor_id: str, severity: int) -> ls.ConstrainingFactor:
     return ls.ConstrainingFactor(factor_id=factor_id, severity=severity)
 
 
-@pytest.mark.parametrize("factors,want", [
-    ([], NONE),
-    ([("fuel", ls.LOGISTICS_SEVERITY_CRITICAL)], NONE),
-    ([("cm.overall_status", ls.LOGISTICS_SEVERITY_DEGRADED)], GREEN),
+_CM_DEGRADED = ("cm.overall_status", ls.LOGISTICS_SEVERITY_DEGRADED)
+
+
+@pytest.mark.parametrize("factors,configuration_judged,staleness_judged,want", [
+    ([], True, True, NONE),
+    ([("fuel", ls.LOGISTICS_SEVERITY_CRITICAL)], True, True, NONE),
+    ([_CM_DEGRADED], True, True, GREEN),
     # Another factor at OK does not stop the asset being green in operation.
-    ([("cm.overall_status", ls.LOGISTICS_SEVERITY_DEGRADED),
-      ("fuel", ls.LOGISTICS_SEVERITY_OK)], GREEN),
-    ([("cm.overall_status", ls.LOGISTICS_SEVERITY_DEGRADED),
-      ("fuel", ls.LOGISTICS_SEVERITY_DEGRADED)], WITH_OTHERS),
+    ([_CM_DEGRADED, ("fuel", ls.LOGISTICS_SEVERITY_OK)], True, True, GREEN),
+    ([_CM_DEGRADED, ("fuel", ls.LOGISTICS_SEVERITY_DEGRADED)], True, True, WITH_OTHERS),
     # An unset severity on another factor is not OK.
-    ([("cm.overall_status", ls.LOGISTICS_SEVERITY_DEGRADED),
-      ("fuel", ls.LOGISTICS_SEVERITY_UNSPECIFIED)], WITH_OTHERS),
+    ([_CM_DEGRADED, ("fuel", ls.LOGISTICS_SEVERITY_UNSPECIFIED)], True, True, WITH_OTHERS),
+    # The configuration status was not judged: unknown, whatever the factors.
+    ([], False, True, UNSPECIFIED),
+    ([("fuel", ls.LOGISTICS_SEVERITY_CRITICAL)], False, True, UNSPECIFIED),
+    # Staleness was not judged: it stops green only.
+    ([_CM_DEGRADED], True, False, UNSPECIFIED),
+    ([_CM_DEGRADED, ("fuel", ls.LOGISTICS_SEVERITY_OK)], True, False, UNSPECIFIED),
+    ([_CM_DEGRADED, ("fuel", ls.LOGISTICS_SEVERITY_DEGRADED)], True, False, WITH_OTHERS),
+    ([], True, False, NONE),
 ])
-def test_configuration_discrepancy_state_rule(factors, want):
+def test_configuration_discrepancy_state_rule(factors, configuration_judged,
+                                              staleness_judged, want):
     got = rules._configuration_discrepancy_state(
-        [_factor(fid, sev) for fid, sev in factors])
+        [_factor(fid, sev) for fid, sev in factors],
+        configuration_judged=configuration_judged,
+        staleness_judged=staleness_judged)
     assert ls.ConfigurationDiscrepancyState.Name(got) == want
 
 

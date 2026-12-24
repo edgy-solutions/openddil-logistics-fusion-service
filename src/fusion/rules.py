@@ -877,15 +877,41 @@ def _eval_operational_state(inputs: FusionInputs,
 CM_FACTOR_ID = "cm.overall_status"
 
 
+# Map ConfigurationStatus → LogisticsSeverity, by name. The configuration
+# statuses fusion has judged: None means judged and no constraint. A status
+# not in this table (CONFIG_STATUS_UNSPECIFIED, or one added to the enum
+# later) is not judged, and raises no factor either; the configuration
+# discrepancy state tells the two apart (see _configuration_discrepancy_state).
+_CM_STATUS_SEVERITY: dict[str, int | None] = {
+    "CONFIG_STATUS_IN_COMPLIANCE":        None,
+    "CONFIG_STATUS_MINOR_DISCREPANCY":    None,  # advisory; not a constraint
+    "CONFIG_STATUS_MAJOR_DISCREPANCY":    ls.LOGISTICS_SEVERITY_DEGRADED,
+    "CONFIG_STATUS_NOT_MISSION_CAPABLE":  ls.LOGISTICS_SEVERITY_DEGRADED,
+}
+
+
+def _cm_status_name(inputs: FusionInputs) -> str | None:
+    """The configuration status's enum name, or None when there is no
+    configuration state or the number is not in the enum. Re-derives the
+    name via enum lookup so a renumbering in the proto surfaces here rather
+    than silently mis-mapping."""
+    if inputs.cm_state is None:
+        return None
+    cs = inputs.cm_state.DESCRIPTOR.fields_by_name["overall_status"].enum_type
+    value = cs.values_by_number.get(inputs.cm_state.overall_status)
+    return value.name if value is not None else None
+
+
+def _cm_status_judged(inputs: FusionInputs) -> bool:
+    return _cm_status_name(inputs) in _CM_STATUS_SEVERITY
+
+
 def _eval_cm_state(inputs: FusionInputs,
                     thresholds: Thresholds) -> ls.ConstrainingFactor | None:
     if inputs.cm_state is None:
         return None
-    overall = inputs.cm_state.overall_status
-    # Map ConfigurationStatus → LogisticsSeverity.
-    # Values come from openddil.configuration.v1.ConfigurationStatus.
-    # Re-derive numeric values via enum lookup so a renumbering in the proto
-    # surfaces here rather than silently mis-mapping.
+    # Values come from openddil.configuration.v1.ConfigurationStatus; see
+    # _CM_STATUS_SEVERITY and _cm_status_name.
     #
     # 2026-07-14: CM contribution CAPPED at DEGRADED per ADR-0026 (CM and
     # operational state are orthogonal axes; a records-compliance judgment
@@ -915,19 +941,8 @@ def _eval_cm_state(inputs: FusionInputs,
     # configuration_discrepancy (ADR-0035 IH-2, amended 2026-12-24); see
     # _configuration_discrepancy_state. That is a state the factors
     # already show, not a waiver: no waiver record lies behind it.
-    cs = inputs.cm_state.DESCRIPTOR.fields_by_name["overall_status"].enum_type
-    name_to_sev: dict[str, int | None] = {
-        "CONFIG_STATUS_UNSPECIFIED":          None,
-        "CONFIG_STATUS_IN_COMPLIANCE":        None,
-        "CONFIG_STATUS_MINOR_DISCREPANCY":    None,  # advisory; not a constraint
-        "CONFIG_STATUS_MAJOR_DISCREPANCY":    ls.LOGISTICS_SEVERITY_DEGRADED,
-        "CONFIG_STATUS_NOT_MISSION_CAPABLE":  ls.LOGISTICS_SEVERITY_DEGRADED,
-    }
-    try:
-        status_name = cs.values_by_number[overall].name
-    except KeyError:
-        return None
-    sev = name_to_sev.get(status_name)
+    status_name = _cm_status_name(inputs)
+    sev = _CM_STATUS_SEVERITY.get(status_name)
     if sev is None:
         return None
     return ls.ConstrainingFactor(
@@ -935,6 +950,21 @@ def _eval_cm_state(inputs: FusionInputs,
         severity=sev,
         description=f"As-Maintained configuration status: {status_name}",
     )
+
+
+def _telemetry_sample_ns(inputs: FusionInputs) -> int:
+    """The telemetry's sample time in ns, or 0 when there is no telemetry
+    or the producer did not set one."""
+    if inputs.latest_telemetry is None:
+        return 0
+    sample_ts = inputs.latest_telemetry.provenance.sample_time
+    return sample_ts.ToNanoseconds() if sample_ts.seconds or sample_ts.nanos else 0
+
+
+def _staleness_judged(inputs: FusionInputs) -> bool:
+    """False only when there is telemetry with no sample time, the one case
+    _eval_staleness returns no factor because it cannot judge."""
+    return inputs.latest_telemetry is None or _telemetry_sample_ns(inputs) != 0
 
 
 def _eval_staleness(inputs: FusionInputs,
@@ -953,10 +983,11 @@ def _eval_staleness(inputs: FusionInputs,
             severity=ls.LOGISTICS_SEVERITY_DEGRADED,
             description="No telemetry observed for this asset yet",
         )
-    sample_ts = inputs.latest_telemetry.provenance.sample_time
-    sample_ns = sample_ts.ToNanoseconds() if sample_ts.seconds or sample_ts.nanos else 0
+    sample_ns = _telemetry_sample_ns(inputs)
     if sample_ns == 0:
-        return None  # producer didn't set sample_time; can't judge staleness
+        # Producer didn't set sample_time; can't judge staleness. No factor,
+        # and _staleness_judged says so to the discrepancy state.
+        return None
     age_s = (now_ns - sample_ns) / 1_000_000_000
     if age_s < thresholds.stale_input_seconds:
         return None
@@ -971,26 +1002,38 @@ def _eval_staleness(inputs: FusionInputs,
 
 
 def _configuration_discrepancy_state(
-        factors: Iterable[ls.ConstrainingFactor]) -> int:
+        factors: Iterable[ls.ConstrainingFactor], *,
+        configuration_judged: bool,
+        staleness_judged: bool) -> int:
     """ADR-0035 IH-2 (amended 2026-12-24): whether the configuration factor
-    is what holds this status below OK.
+    is what holds this status below OK. Unknown never reads as NONE.
 
-    NONE: no configuration factor (a minor discrepancy raises none, and
-    neither does an asset with no configuration state yet).
+    UNSPECIFIED: the configuration status was not judged (no configuration
+    state, CONFIG_STATUS_UNSPECIFIED, or a status fusion does not map); or
+    the configuration factor is the only factor not OK but staleness could
+    not be judged (telemetry with no sample time).
+    NONE: the configuration status was judged and raised no factor (in
+    compliance, or a minor discrepancy).
     OPERATIONALLY_GREEN: the configuration factor is the only factor not
-    OK; every other factor is LOGISTICS_SEVERITY_OK, or there is none.
-    WITH_OTHER_FACTORS: some other factor is not OK as well.
+    OK; every other factor is LOGISTICS_SEVERITY_OK, or there is none; and
+    staleness was judged.
+    WITH_OTHER_FACTORS: some other factor is not OK as well. That is known
+    whatever was not judged.
 
-    Reads the factors only, so it never disagrees with them. Claims no
-    waiver.
+    Reads the factors and the two judged flags only, so it never disagrees
+    with the factors. Claims no waiver.
     """
     items = list(factors)
+    if not configuration_judged:
+        return ls.CONFIGURATION_DISCREPANCY_STATE_UNSPECIFIED
     if not any(f.factor_id == CM_FACTOR_ID for f in items):
         return ls.CONFIGURATION_DISCREPANCY_STATE_NONE
-    if all(f.severity == ls.LOGISTICS_SEVERITY_OK
-           for f in items if f.factor_id != CM_FACTOR_ID):
-        return ls.CONFIGURATION_DISCREPANCY_STATE_OPERATIONALLY_GREEN
-    return ls.CONFIGURATION_DISCREPANCY_STATE_WITH_OTHER_FACTORS
+    if not all(f.severity == ls.LOGISTICS_SEVERITY_OK
+               for f in items if f.factor_id != CM_FACTOR_ID):
+        return ls.CONFIGURATION_DISCREPANCY_STATE_WITH_OTHER_FACTORS
+    if not staleness_judged:
+        return ls.CONFIGURATION_DISCREPANCY_STATE_UNSPECIFIED
+    return ls.CONFIGURATION_DISCREPANCY_STATE_OPERATIONALLY_GREEN
 
 
 # ---------------------------------------------------------------------------
@@ -1026,7 +1069,11 @@ def compute_logistics_status(
         platform_variant=inputs.platform_variant,
         overall_severity=overall,
         constraining_factors=factors,
-        configuration_discrepancy=_configuration_discrepancy_state(factors),
+        configuration_discrepancy=_configuration_discrepancy_state(
+            factors,
+            configuration_judged=_cm_status_judged(inputs),
+            staleness_judged=_staleness_judged(inputs),
+        ),
     )
 
     # Earliest non-critical factor's projected_time_to_worse becomes the
