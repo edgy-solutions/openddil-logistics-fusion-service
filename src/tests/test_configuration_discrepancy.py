@@ -382,3 +382,116 @@ def test_a_status_published_before_the_state_existed_is_republished_once(publish
     assert _names(published) == [("LOGISTICS_SEVERITY_OK", NONE)]
     _send_telemetry(ctx, 85.0)
     assert len(published) == 1
+
+
+# ---------------------------------------------------------------------------
+# The stored state follows what was published, not what was computed. It is
+# written after the publish, so a publish that fails or is held back leaves
+# it as it was, and the next recompute still sees the change.
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def broker(published):
+    """The `published` stub, with a switch that makes the publish fail."""
+    from workflows import asset_logistics
+    switch = {"down": False}
+
+    def publish(topic: str, key: str, value: bytes) -> None:
+        if switch["down"]:
+            raise ConnectionError("broker unreachable")
+        if topic == "asset-logistics-status":
+            published.append(ls.AssetLogisticsStatusUpdate.FromString(value))
+
+    asset_logistics.set_kafka_publisher(publish)
+    return switch
+
+
+def _send_telemetry_from(ctx: _StubCtx, fuel: float, edge_id: str) -> None:
+    from workflows.asset_logistics import on_proprietary_update
+    evt = _telemetry(fuel_value=fuel, sample_time_ns=ctx._now_ns - 30_000_000_000)
+    evt.provenance.edge_id = edge_id
+    asyncio.run(on_proprietary_update(ctx, evt.SerializeToString()))
+
+
+def test_a_failed_publish_leaves_the_stored_state_so_the_next_input_sends_it(
+        published, broker):
+    from workflows.asset_logistics import _KEY_LAST_CONFIG_DISCREPANCY
+    ctx = _StubCtx(ASSET_ID, _now_ns())
+    _send_cm(ctx, "CONFIG_STATUS_NOT_MISSION_CAPABLE")
+    _send_telemetry(ctx, 85.0)
+    assert _names(published)[-1] == ("LOGISTICS_SEVERITY_DEGRADED", GREEN)
+    del published[:]
+
+    # Fuel drops: the state moves at the same severity, and the publish fails.
+    broker["down"] = True
+    with pytest.raises(ConnectionError):
+        _send_telemetry(ctx, 25.0)
+    assert published == []
+    assert ctx._state[_KEY_LAST_CONFIG_DISCREPANCY] == (
+        ls.CONFIGURATION_DISCREPANCY_STATE_OPERATIONALLY_GREEN)
+
+    # The next input computes the same status. The stored state is still the
+    # one last published, so the change goes out now, once.
+    broker["down"] = False
+    _send_telemetry(ctx, 25.0)
+    assert _names(published) == [("LOGISTICS_SEVERITY_DEGRADED", WITH_OTHERS)]
+    _send_telemetry(ctx, 25.0)
+    assert len(published) == 1
+
+
+def test_the_timer_publishes_the_state_and_a_failed_tick_leaves_it_stored(
+        published, broker):
+    from workflows.asset_logistics import on_timer
+    ctx = _StubCtx(ASSET_ID, _now_ns())
+    _send_cm(ctx, "CONFIG_STATUS_NOT_MISSION_CAPABLE")
+    _send_telemetry(ctx, 85.0)
+    del published[:]
+
+    # No input arrives and the telemetry ages past the staleness limit: the
+    # severity holds at DEGRADED and the state moves, on the timer alone.
+    stale_ns = Thresholds().stale_input_seconds * 2 * 1_000_000_000
+    ctx._now_ns += stale_ns
+    broker["down"] = True
+    with pytest.raises(ConnectionError):
+        asyncio.run(on_timer(ctx, {}))
+    assert published == []
+
+    # The next input is the same configuration status again, so nothing but
+    # the stored state can tell this recompute the state has moved.
+    broker["down"] = False
+    _send_cm(ctx, "CONFIG_STATUS_NOT_MISSION_CAPABLE")
+    assert _names(published) == [("LOGISTICS_SEVERITY_DEGRADED", WITH_OTHERS)]
+
+    # A tick that publishes carries the state too.
+    ctx._now_ns += stale_ns
+    asyncio.run(on_timer(ctx, {}))
+    assert _names(published)[-1] == ("LOGISTICS_SEVERITY_DEGRADED", WITH_OTHERS)
+    assert len(published) == 2
+
+
+@pytest.fixture
+def edge_02_has_its_own_stack(published):
+    from workflows import asset_logistics
+    asset_logistics.set_thresholds(Thresholds(other_stack_ids=frozenset({"edge-02"})))
+    yield
+    asset_logistics.set_thresholds(Thresholds())
+
+
+def test_a_held_asset_publishes_the_change_once_the_hold_ends(
+        published, broker, edge_02_has_its_own_stack):
+    ctx = _StubCtx(ASSET_ID, _now_ns())
+    _send_cm(ctx, "CONFIG_STATUS_NOT_MISSION_CAPABLE")
+    _send_telemetry_from(ctx, 85.0, "edge-01")
+    assert _names(published) == [("LOGISTICS_SEVERITY_DEGRADED", GREEN)]
+    del published[:]
+
+    # The asset's ingest moves to a node with its own stack: this fusion
+    # holds, and the state moves while it does.
+    _send_telemetry_from(ctx, 25.0, "edge-02")
+    assert published == []
+
+    # The ingest comes back. The status is the one computed while held; the
+    # change goes out now, once.
+    _send_telemetry_from(ctx, 25.0, "edge-01")
+    assert _names(published) == [("LOGISTICS_SEVERITY_DEGRADED", WITH_OTHERS)]
+    _send_telemetry_from(ctx, 25.0, "edge-01")
+    assert len(published) == 1
