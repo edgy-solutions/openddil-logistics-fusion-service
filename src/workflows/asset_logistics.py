@@ -691,8 +691,11 @@ async def on_effector_event(ctx: restate.ObjectContext, raw: bytes) -> None:
     lowers `expended[munition_key]`, floored at 0, so remaining never rises
     above the declared load (`apply_resupply`); it shares Fire's dedup list
     and, when counted, recomputes and publishes the same way. Events for one
-    launcher arrive in order (the topic is keyed by launcher_urn), so a
-    refill lands between the Fires it sits between.
+    launcher are sent in order (the topic is keyed by launcher_urn), so a
+    refill lands between the Fires it sits between. Delivery is at least
+    once, and a resend can arrive late and out of order: the dedup list
+    makes such a repeat change nothing, for the last 4,096 counted events
+    per launcher (`MAX_COUNTED_URNS`).
 
     Detonation has no supply effect — expended is counted at Fire — and is
     never refused; it is only counted as seen."""
